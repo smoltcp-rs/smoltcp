@@ -842,9 +842,10 @@ fn test_handle_valid_ndisc_request(#[case] medium: Medium) {
 }
 
 #[rstest]
-#[case(Medium::Ethernet)]
+#[case(Medium::Ethernet, false)]
+#[cfg_attr(feature = "proto-ipv4", case(Medium::Ethernet, true))]
 #[cfg(feature = "proto-ipv6-slaac")]
-fn test_router_advertisement(#[case] medium: Medium) {
+fn test_router_advertisement(#[case] medium: Medium, #[case] ipv4_route: bool) {
     fn recv_icmpv6(
         device: &mut crate::tests::TestingDevice,
         timestamp: Instant,
@@ -899,6 +900,24 @@ fn test_router_advertisement(#[case] medium: Medium) {
     iface.update_ip_addrs(|ip_addrs| {
         ip_addrs.push(IpCidr::Ipv6(local_ip_addr)).unwrap();
     });
+
+    // An IPv4 default route already in the table (as DHCPv4 leaves it) must
+    // not keep SLAAC from adding its IPv6 default route (#1191).
+    #[cfg(feature = "proto-ipv4")]
+    if ipv4_route {
+        iface
+            .routes_mut()
+            .add_default_ipv4_route(Ipv4Address::new(192, 0, 2, 1))
+            .unwrap();
+    }
+    let ipv4_routes = usize::from(ipv4_route);
+    let ipv6_routes = |routes: &[crate::iface::Route]| {
+        routes
+            .iter()
+            .filter(|r| matches!(r.cidr, IpCidr::Ipv6(_)))
+            .cloned()
+            .collect::<std::vec::Vec<_>>()
+    };
 
     let mut sockets = SocketSet::new(vec![]);
     iface.poll(Instant::ZERO, &mut device, &mut sockets);
@@ -999,7 +1018,9 @@ fn test_router_advertisement(#[case] medium: Medium) {
         assert_eq!(generated, expected);
     }
     // Verify the pushed route matches expected
-    iface.routes_mut().update(|route| {
+    iface.routes_mut().update(|routes| {
+        assert_eq!(routes.len(), 1 + ipv4_routes);
+        let route = ipv6_routes(routes);
         assert_eq!(route.len(), 1);
         assert_eq!(
             route[0].cidr,
@@ -1048,8 +1069,9 @@ fn test_router_advertisement(#[case] medium: Medium) {
 
     iface.poll(now, &mut device, &mut sockets);
     assert_eq!(iface.ip_addrs().len(), 1);
-    iface.routes_mut().update(|route| {
-        assert_eq!(route.len(), 1);
+    iface.routes_mut().update(|routes| {
+        assert_eq!(routes.len(), 1 + ipv4_routes);
+        assert_eq!(ipv6_routes(routes).len(), 1);
     });
 
     // Craft router advertisement with zero router lifetime
@@ -1085,8 +1107,9 @@ fn test_router_advertisement(#[case] medium: Medium) {
 
     let now = Instant::from_secs(20);
     iface.poll(now, &mut device, &mut sockets);
-    iface.routes_mut().update(|route| {
-        assert_eq!(route.len(), 0);
+    iface.routes_mut().update(|routes| {
+        assert_eq!(routes.len(), ipv4_routes, "the IPv4 route stays");
+        assert_eq!(ipv6_routes(routes).len(), 0);
     });
 }
 
