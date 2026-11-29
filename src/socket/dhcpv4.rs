@@ -168,6 +168,9 @@ pub struct Socket<'a> {
     /// Ignore NAKs.
     ignore_naks: bool,
 
+    /// Whether to send a client identifier (option 61).
+    client_identifier: bool,
+
     /// Server port config
     pub(crate) server_port: u16,
 
@@ -206,6 +209,7 @@ impl<'a> Socket<'a> {
             max_lease_duration: None,
             retry_config: RetryConfig::default(),
             ignore_naks: false,
+            client_identifier: true,
             outgoing_options: &[],
             parameter_request_list: None,
             receive_packet_buffer: None,
@@ -277,6 +281,18 @@ impl<'a> Socket<'a> {
     /// or rogue DHCP servers, however.
     pub fn set_ignore_naks(&mut self, ignore_naks: bool) {
         self.ignore_naks = ignore_naks;
+    }
+
+    /// Set whether to send a client identifier (option 61) holding the
+    /// hardware address. Enabled by default.
+    ///
+    /// Servers key a lease by the client identifier when there is one and by
+    /// the hardware address otherwise. A device whose hardware address is also
+    /// used by other software that sends no client identifier (another
+    /// firmware on the same hardware, a boot loader) gets a lease of its own
+    /// under each, and so a different address, unless it sends none either.
+    pub fn set_client_identifier(&mut self, enable: bool) {
+        self.client_identifier = enable;
     }
 
     /// Set the server/client port
@@ -587,7 +603,7 @@ impl<'a> Socket<'a> {
             relay_agent_ip: Ipv4Address::UNSPECIFIED,
             broadcast: false,
             requested_ip: None,
-            client_identifier: Some(ethernet_addr),
+            client_identifier: self.client_identifier.then_some(ethernet_addr),
             server_identifier: None,
             parameter_request_list: Some(
                 self.parameter_request_list
@@ -1159,6 +1175,28 @@ mod test {
             }
             _ => panic!("Invalid state"),
         }
+    }
+
+    #[rstest]
+    #[case::ip(Medium::Ethernet)]
+    #[cfg(feature = "medium-ethernet")]
+    fn test_bind_without_client_identifier(#[case] medium: Medium) {
+        let mut s = socket(medium);
+        s.set_client_identifier(false);
+
+        let discover = DhcpRepr {
+            client_identifier: None,
+            ..DHCP_DISCOVER
+        };
+        let request = DhcpRepr {
+            client_identifier: None,
+            ..DHCP_REQUEST
+        };
+        recv!(s, [(IP_BROADCAST, UDP_SEND, discover)]);
+        send!(s, (IP_RECV, UDP_RECV, dhcp_offer()));
+        recv!(s, [(IP_BROADCAST, UDP_SEND, request)]);
+        send!(s, (IP_RECV, UDP_RECV, dhcp_ack()));
+        assert!(matches!(s.poll(), Some(Event::Configured(_))));
     }
 
     #[rstest]
