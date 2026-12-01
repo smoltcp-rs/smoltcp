@@ -147,13 +147,18 @@ impl ops::Add<Duration> for Instant {
     type Output = Instant;
 
     fn add(self, rhs: Duration) -> Instant {
-        Instant::from_micros(self.micros + rhs.total_micros() as i64)
+        // Saturating add: a very large `rhs` (e.g. a keep-alive interval near
+        // `i64::MAX` microseconds) must not overflow. A debug build would
+        // otherwise panic and a release build would silently wrap to a deadline
+        // in the past (see issue #1235). Saturating at `i64::MAX` yields the
+        // furthest representable deadline, which is the intended semantics.
+        Instant::from_micros(self.micros.saturating_add(rhs.total_micros() as i64))
     }
 }
 
 impl ops::AddAssign<Duration> for Instant {
     fn add_assign(&mut self, rhs: Duration) {
-        self.micros += rhs.total_micros() as i64;
+        self.micros = self.micros.saturating_add(rhs.total_micros() as i64);
     }
 }
 
@@ -366,6 +371,29 @@ mod test {
             Instant::from_millis(7) - Duration::from_millis(5),
             Instant::from_millis(2)
         );
+    }
+
+    #[test]
+    fn test_instant_add_saturates_on_overflow() {
+        // Regression test for issue #1235: `Instant + Duration` used to compute
+        // `self.micros + rhs.total_micros() as i64`, which overflows (panic in
+        // debug builds, silent wrap in release) for a very large duration such
+        // as a keep-alive interval near `i64::MAX` microseconds. The add must
+        // saturate at the furthest representable instant instead.
+        let huge = Duration::from_micros(i64::MAX as u64);
+        let base = Instant::from_millis(1000);
+
+        // `Add` must not panic and must saturate at `i64::MAX` micros.
+        let sum = base + huge;
+        assert_eq!(sum, Instant::from_micros(i64::MAX));
+
+        // `AddAssign` must behave identically.
+        let mut acc = base;
+        acc += huge;
+        assert_eq!(acc, Instant::from_micros(i64::MAX));
+
+        // Adding a huge duration to an already-saturated instant stays put.
+        assert_eq!(Instant::from_micros(i64::MAX) + huge, Instant::from_micros(i64::MAX));
     }
 
     #[test]
