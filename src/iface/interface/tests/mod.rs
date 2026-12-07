@@ -156,6 +156,50 @@ fn test_handle_udp_broadcast(#[case] medium: Medium) {
     );
 }
 
+/// A datagram with no route is dropped, not kept: kept, it would block every datagram
+/// queued behind it on the socket for good.
+#[test]
+#[cfg(all(
+    feature = "socket-udp",
+    feature = "proto-ipv4",
+    feature = "medium-ethernet"
+))]
+fn test_udp_no_route_does_not_block_socket() {
+    use crate::socket::udp;
+    use crate::wire::{EthernetFrame, IpEndpoint};
+
+    let (mut iface, mut sockets, mut device) = setup(Medium::Ethernet);
+
+    let rx_buffer = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY], vec![0; 64]);
+    let tx_buffer = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 2], vec![0; 64]);
+    let handle = sockets.add(udp::Socket::new(rx_buffer, tx_buffer));
+
+    let socket = sockets.get_mut::<udp::Socket>(handle);
+    socket.bind(1234).unwrap();
+    // Off-link, and the interface has no default route.
+    let unroutable = IpEndpoint::new(IpAddress::v4(10, 0, 0, 1), 123);
+    // On-link (192.168.1.0/24).
+    let on_link = IpEndpoint::new(IpAddress::v4(192, 168, 1, 2), 123);
+    socket.send_slice(b"lost", unroutable).unwrap();
+    socket.send_slice(b"sent", on_link).unwrap();
+
+    iface.poll(Instant::ZERO, &mut device, &mut sockets);
+
+    // The unroutable datagram is gone; the on-link one waits for its neighbor,
+    // which is being resolved.
+    let socket = sockets.get_mut::<udp::Socket>(handle);
+    assert_eq!(socket.send_queue(), b"sent".len());
+    let frames = recv_all(&mut device, Instant::ZERO);
+    // Leave out IPv6 frames (the interface's own multicast reports on its first poll):
+    // one ARP request, and no IPv4 datagram.
+    let types: Vec<EthernetProtocol> = frames
+        .iter()
+        .map(|f| EthernetFrame::new_checked(&f[..]).unwrap().ethertype())
+        .filter(|t| *t != EthernetProtocol::Ipv6)
+        .collect();
+    assert_eq!(types, [EthernetProtocol::Arp]);
+}
+
 #[test]
 #[cfg(all(feature = "medium-ip", feature = "socket-tcp", feature = "proto-ipv6"))]
 pub fn tcp_not_accepted() {

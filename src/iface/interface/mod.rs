@@ -738,9 +738,19 @@ impl Interface {
                     EgressError::Exhausted
                 })?;
 
-                inner
-                    .dispatch_ip(t, meta, response, &mut self.fragmenter)
-                    .map_err(|_| EgressError::Dispatch)?;
+                match inner.dispatch_ip(t, meta, response, &mut self.fragmenter) {
+                    Ok(()) => {}
+                    // Retrying won't help until the configuration changes, and a packet
+                    // kept in the socket would block every packet queued behind it. Drop it,
+                    // as a router would; TCP retransmits on its own timers.
+                    Err(DispatchError::NoRoute) => {
+                        net_debug!(
+                            "no route to {}, dropping packet",
+                            neighbor_addr.expect("non-IP response packet")
+                        );
+                    }
+                    Err(DispatchError::NeighborPending) => return Err(EgressError::Dispatch),
+                }
 
                 result = PollResult::SocketStateChanged;
 
