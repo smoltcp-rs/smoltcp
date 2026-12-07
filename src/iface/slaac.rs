@@ -94,6 +94,10 @@ pub struct Slaac {
     num_solicitations: u8,
 }
 
+/// The length of the interface identifier SLAAC forms an address with: a modified EUI-64,
+/// 64 bits (RFC 4291 2.5.1; RFC 2464 4 for Ethernet), as `Ipv6Address::from_link_prefix` builds.
+const INTERFACE_ID_LEN: u8 = 64;
+
 impl Slaac {
     pub(super) fn new() -> Self {
         Self {
@@ -185,6 +189,14 @@ impl Slaac {
 
     fn process_prefix(&mut self, prefix: NdiscPrefixInformation, now: Instant) {
         if !prefix.flags.contains(NdiscPrefixInfoFlags::ADDRCONF) {
+            return;
+        }
+        // RFC 4862 5.5.3 (d): if the prefix length plus the interface identifier's length is not
+        // 128, the option MUST be ignored for address configuration. Other prefix lengths are
+        // valid on a link (on-link prefixes, static or DHCPv6 addresses), just not for SLAAC.
+        // This also keeps a length over 128, which anyone on the link can send, from reaching
+        // `Ipv6Cidr::new`, which panics on it.
+        if prefix.prefix_len != 128 - INTERFACE_ID_LEN {
             return;
         }
 
@@ -382,6 +394,24 @@ mod test {
         slaac.rs_sent(now);
         assert_eq!(slaac.phase, Phase::None);
         assert!(slaac.poll_at(now).is_none());
+    }
+
+    #[test]
+    fn test_prefix_len_mismatch_ignored() {
+        // RFC 4862 5.5.3 (d): only a prefix length that adds up to 128 with the 64-bit
+        // interface identifier is used; a length over 128 used to panic in Ipv6Cidr::new.
+        let mut slaac = Slaac::new();
+        let now = Instant::from_millis(1);
+        for prefix_len in [0, 48, 63, 65, 128, 129, 255] {
+            let prefix = NdiscPrefixInformation {
+                prefix_len,
+                ..PREFIX
+            };
+            slaac.process_advertisement(&SOURCE, VALID, Some(prefix), now);
+            assert!(slaac.prefix().is_empty(), "prefix length {prefix_len}");
+        }
+        slaac.process_advertisement(&SOURCE, VALID, Some(PREFIX), now);
+        assert_eq!(slaac.prefix().len(), 1);
     }
 
     #[test]
