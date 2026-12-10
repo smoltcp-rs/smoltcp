@@ -210,7 +210,7 @@ impl<'a, H> PacketBuffer<'a, H> {
     }
 
     /// Dequeue a single packet from the buffer, and return a reference to its payload
-    /// as well as its header, or return `Err(Error::Exhausted)` if the buffer is empty.
+    /// as well as its header, or return `Err(Empty)` if the buffer is empty.
     pub fn dequeue(&mut self) -> Result<(H, &mut [u8]), Empty> {
         self.dequeue_padding();
 
