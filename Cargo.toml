@@ -34,7 +34,7 @@ env_logger = "0.11"
 getopts = "0.2"
 rand = "0.10"
 url = "2.0"
-rstest = "0.17"
+rstest = "0.29"
 insta = "1.41.1"
 rand_chacha = "0.10"
 

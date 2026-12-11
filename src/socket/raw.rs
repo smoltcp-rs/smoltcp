@@ -475,6 +475,7 @@ impl<'a> Socket<'a> {
 
 #[cfg(test)]
 mod test {
+    use crate::iface::Context;
     use crate::phy::Medium;
     use crate::tests::setup;
     use rstest::*;
