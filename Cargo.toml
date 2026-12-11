@@ -26,10 +26,10 @@ log = { version = "0.4.4", default-features = false, optional = true }
 libc = { version = "0.2.18", optional = true }
 bitflags = { version = "1.0", default-features = false }
 defmt = { version = "1", optional = true, features = ["ip_in_core"] }
-cfg-if = "1.0.0"
 heapless = "0.9"
 
 [dev-dependencies]
+cfg-if = "1.0.0"
 env_logger = "0.10"
 getopts = "0.2"
 rand = "0.8"
