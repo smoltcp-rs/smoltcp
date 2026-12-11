@@ -47,7 +47,7 @@ enum_with_unknown! {
 }
 
 bitflags! {
-    #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+    #[derive(PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Clone, Copy)]
     pub struct Flags: u16 {
         const RESPONSE            = 0b1000_0000_0000_0000;
         const AUTHORITATIVE       = 0b0000_0100_0000_0000;
@@ -56,6 +56,13 @@ bitflags! {
         const RECURSION_AVAILABLE = 0b0000_0000_1000_0000;
         const AUTHENTIC_DATA      = 0b0000_0000_0010_0000;
         const CHECK_DISABLED      = 0b0000_0000_0001_0000;
+    }
+}
+
+#[cfg(feature = "defmt")]
+impl defmt::Format for Flags {
+    fn format(&self, fmt: defmt::Formatter) {
+        self.bits().format(fmt);
     }
 }
 
@@ -225,7 +232,7 @@ impl<T: AsRef<[u8]> + AsMut<[u8]>> Packet<T> {
 
     pub fn set_flags(&mut self, val: Flags) {
         let field = &mut self.buffer.as_mut()[field::FLAGS];
-        let mask = Flags::all().bits;
+        let mask = Flags::all().bits();
         let old = NetworkEndian::read_u16(field);
         NetworkEndian::write_u16(field, (old & !mask) | val.bits());
     }
