@@ -47,7 +47,7 @@ enum_with_unknown! {
 }
 
 bitflags! {
-    #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+    #[derive(PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Clone, Copy)]
     pub struct Flags: u16 {
         const RESPONSE            = 0b1000_0000_0000_0000;
         const AUTHORITATIVE       = 0b0000_0100_0000_0000;
@@ -56,6 +56,13 @@ bitflags! {
         const RECURSION_AVAILABLE = 0b0000_0000_1000_0000;
         const AUTHENTIC_DATA      = 0b0000_0000_0010_0000;
         const CHECK_DISABLED      = 0b0000_0000_0001_0000;
+    }
+}
+
+#[cfg(feature = "defmt")]
+impl defmt::Format for Flags {
+    fn format(&self, fmt: defmt::Formatter) {
+        self.bits().format(fmt);
     }
 }
 
