@@ -30,14 +30,13 @@ cfg-if = "1.0.0"
 heapless = "0.9"
 
 [dev-dependencies]
-env_logger = "0.10"
+env_logger = "0.11"
 getopts = "0.2"
-rand = "0.8"
+rand = "0.10"
 url = "2.0"
-rstest = "0.17"
+rstest = "0.29"
 insta = "1.41.1"
-rand_chacha = "0.3.1"
-idna = { version = "=1.0.1" }
+rand_chacha = "0.10"
 
 [features]
 std = ["managed/std", "alloc"]

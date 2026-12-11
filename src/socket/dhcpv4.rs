@@ -796,6 +796,7 @@ mod test {
     use std::ops::{Deref, DerefMut};
 
     use super::*;
+    use crate::iface::Context;
     use crate::wire::EthernetAddress;
 
     // =========================================================================================//
