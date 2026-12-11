@@ -37,7 +37,6 @@ url = "2.0"
 rstest = "0.17"
 insta = "1.41.1"
 rand_chacha = "0.10"
-idna = { version = "=1.0.1" }
 
 [features]
 std = ["managed/std", "alloc"]
