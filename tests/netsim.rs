@@ -5,7 +5,7 @@ use std::io::Write as _;
 use std::rc::Rc;
 use std::sync::Mutex;
 
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::Tracer;
@@ -94,7 +94,7 @@ fn netsim_multiflow() {
             let flow_spec = FlowSpec {
                 rtt: Box::new(move |rng| {
                     Duration::from_millis(
-                        (rtt.total_millis() as f64 * rng.gen_range(0.5..=1.5)) as u64,
+                        (rtt.total_millis() as f64 * rng.random_range(0.5..=1.5)) as u64,
                     )
                 }),
                 loss: wire_loss,
@@ -492,7 +492,7 @@ impl Wire {
     }
 
     fn push(&mut self, data: Vec<u8>, tx_done: Instant) {
-        if self.rng.r#gen::<f64>() < self.loss {
+        if self.rng.random::<f64>() < self.loss {
             log::info!("PACKET LOST (wire)");
             return;
         }
