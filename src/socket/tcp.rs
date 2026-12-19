@@ -306,8 +306,9 @@ impl RttEstimator {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 enum Timer {
-    Idle {
-        keep_alive_at: Option<Instant>,
+    Idle,
+    KeepAlive {
+        expires_at: Option<Instant>,
     },
     Retransmit {
         expires_at: Instant,
@@ -327,16 +328,14 @@ const CLOSE_DELAY: Duration = Duration::from_millis(10_000);
 
 impl Timer {
     fn new() -> Timer {
-        Timer::Idle {
-            keep_alive_at: None,
-        }
+        Timer::Idle
     }
 
     fn should_keep_alive(&self, timestamp: Instant) -> bool {
         match *self {
-            Timer::Idle {
-                keep_alive_at: Some(keep_alive_at),
-            } if timestamp >= keep_alive_at => true,
+            Timer::KeepAlive {
+                expires_at: Some(expires_at),
+            } if timestamp >= expires_at => true,
             _ => false,
         }
     }
@@ -365,12 +364,11 @@ impl Timer {
 
     fn poll_at(&self) -> PollAt {
         match *self {
-            Timer::Idle {
-                keep_alive_at: Some(keep_alive_at),
-            } => PollAt::Time(keep_alive_at),
-            Timer::Idle {
-                keep_alive_at: None,
-            } => PollAt::Ingress,
+            Timer::Idle => PollAt::Ingress,
+            Timer::KeepAlive {
+                expires_at: Some(expires_at),
+            } => PollAt::Time(expires_at),
+            Timer::KeepAlive { expires_at: None } => PollAt::Now,
             Timer::ZeroWindowProbe { expires_at, .. } => PollAt::Time(expires_at),
             Timer::Retransmit { expires_at, .. } => PollAt::Time(expires_at),
             Timer::FastRetransmit => PollAt::Now,
@@ -379,34 +377,46 @@ impl Timer {
     }
 
     fn set_for_idle(&mut self, timestamp: Instant, interval: Option<Duration>) {
-        *self = Timer::Idle {
-            keep_alive_at: interval.map(|interval| timestamp + interval),
+        *self = match interval {
+            Some(interval) => Timer::KeepAlive {
+                expires_at: Some(timestamp + interval),
+            },
+            None => Timer::Idle,
         }
     }
 
     fn set_keep_alive(&mut self) {
-        if let Timer::Idle { keep_alive_at } = self
-            && keep_alive_at.is_none()
-        {
-            *keep_alive_at = Some(Instant::from_millis(0))
+        if let Timer::Idle = self {
+            *self = Timer::KeepAlive { expires_at: None };
         }
     }
 
     fn cancel_keep_alive(&mut self) {
-        if let Timer::Idle { keep_alive_at } = self {
-            *keep_alive_at = None;
+        if let Timer::KeepAlive { .. } = self {
+            *self = Timer::Idle;
+        }
+    }
+
+    fn update_keep_alive(&mut self, old: Duration, new: Duration) {
+        if let Timer::KeepAlive {
+            expires_at: Some(expires_at),
+        } = self
+        {
+            // Keep the start of the current idle period.
+            *expires_at = *expires_at - old + new;
         }
     }
 
     fn rewind_keep_alive(&mut self, timestamp: Instant, interval: Option<Duration>) {
-        if let Timer::Idle { keep_alive_at } = self {
-            *keep_alive_at = interval.map(|interval| timestamp + interval)
+        if self.is_idle() {
+            self.set_for_idle(timestamp, interval);
         }
     }
 
     fn set_for_retransmit(&mut self, timestamp: Instant, delay: Duration) {
         match *self {
-            Timer::Idle { .. }
+            Timer::Idle
+            | Timer::KeepAlive { .. }
             | Timer::FastRetransmit
             | Timer::Retransmit { .. }
             | Timer::ZeroWindowProbe { .. } => {
@@ -446,7 +456,7 @@ impl Timer {
     }
 
     fn is_idle(&self) -> bool {
-        matches!(self, Timer::Idle { .. })
+        matches!(self, Timer::Idle | Timer::KeepAlive { .. })
     }
 
     fn is_zero_window_probe(&self) -> bool {
@@ -924,15 +934,16 @@ impl<'a> Socket<'a> {
     ///
     /// The keep-alive functionality together with the timeout functionality allows to react
     /// to these error conditions.
+    ///
+    /// On an idle connection, enabling keep-alive starts the first interval
+    /// on the next poll. Changing an active interval preserves elapsed idle time.
     pub fn set_keep_alive(&mut self, interval: Option<Duration>) {
-        self.keep_alive = interval;
-        if self.keep_alive.is_some() {
-            // If the connection is idle and we've just set the option, it would not take effect
-            // until the next packet, unless we wind up the timer explicitly.
-            self.timer.set_keep_alive();
-        } else {
-            self.timer.cancel_keep_alive();
+        match (self.keep_alive, interval) {
+            (None, Some(_)) => self.timer.set_keep_alive(),
+            (Some(old), Some(new)) => self.timer.update_keep_alive(old, new),
+            (_, None) => self.timer.cancel_keep_alive(),
         }
+        self.keep_alive = interval;
     }
 
     /// Return the time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
@@ -2267,11 +2278,7 @@ impl<'a> Socket<'a> {
                     self.timer.set_for_retransmit(cx.now(), rto);
                 }
             }
-            Timer::Idle { .. } => {
-                // any packet on idle refresh the keepalive timer.
-                self.timer.set_for_idle(cx.now(), self.keep_alive);
-            }
-            _ => {}
+            _ => self.timer.rewind_keep_alive(cx.now(), self.keep_alive),
         }
 
         // start/stop the Zero Window Probe timer.
@@ -2547,6 +2554,11 @@ impl<'a> Socket<'a> {
             // So, we start counting the timeout not from the last received packet
             // but from the first transmitted one.
             self.remote_last_ts = Some(cx.now());
+        }
+
+        // set_keep_alive has no clock, so arm the first probe here.
+        if let Timer::KeepAlive { expires_at: None } = self.timer {
+            self.timer.set_for_idle(cx.now(), self.keep_alive);
         }
 
         self.congestion_controller
@@ -8966,6 +8978,7 @@ mod test {
         let mut s = socket_established();
         s.set_keep_alive(Some(Duration::from_millis(50)));
         s.set_timeout(Some(Duration::from_millis(100)));
+        recv_nothing!(s, time 50);
         recv!(s, time 100, Ok(TcpRepr {
             seq_number: LOCAL_SEQ,
             ack_number: Some(REMOTE_SEQ + 1),
@@ -9089,15 +9102,8 @@ mod test {
         let mut s = socket_established();
         s.set_keep_alive(Some(Duration::from_millis(100)));
 
-        // drain the forced keep-alive packet
         assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Now);
-        recv!(s, time 0, Ok(TcpRepr {
-            seq_number: LOCAL_SEQ,
-            ack_number: Some(REMOTE_SEQ + 1),
-            payload:    &[0],
-            ..RECV_TEMPL
-        }));
-
+        recv_nothing!(s, time 0);
         assert_eq!(
             s.socket.poll_at(&mut s.cx),
             PollAt::Time(Instant::from_millis(100))
@@ -9146,17 +9152,31 @@ mod test {
 
         s.set_keep_alive(Some(Duration::from_millis(100)));
 
-        recv!(s, time 0, Ok(TcpRepr {
-            seq_number: LOCAL_SEQ,
-            ack_number: Some(REMOTE_SEQ + 1),
-            payload:    &[0],
-            ..RECV_TEMPL
-        }));
-
+        recv_nothing!(s, time 0);
         s.set_keep_alive(None);
 
         recv_nothing!(s, time 100);
         assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Ingress);
+    }
+
+    #[test]
+    fn test_change_keep_alive_interval() {
+        let mut s = socket_established();
+        s.set_keep_alive(Some(Duration::from_millis(100)));
+        recv_nothing!(s, time 10);
+        recv_nothing!(s, time 35);
+
+        // Both deadlines are relative to the start of the idle period.
+        s.set_keep_alive(Some(Duration::from_millis(50)));
+        assert_eq!(
+            s.socket.poll_at(&mut s.cx),
+            PollAt::Time(Instant::from_millis(60))
+        );
+        s.set_keep_alive(Some(Duration::from_millis(200)));
+        assert_eq!(
+            s.socket.poll_at(&mut s.cx),
+            PollAt::Time(Instant::from_millis(210))
+        );
     }
 
     // =========================================================================================//
