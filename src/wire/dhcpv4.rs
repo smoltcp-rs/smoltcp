@@ -12,6 +12,7 @@ use crate::wire::{EthernetAddress, Ipv4Address};
 pub const SERVER_PORT: u16 = 67;
 pub const CLIENT_PORT: u16 = 68;
 pub const MAX_DNS_SERVER_COUNT: usize = 3;
+pub const MAX_NTP_SERVER_COUNT: usize = 3;
 
 const DHCP_MAGIC_NUMBER: u32 = 0x63825363;
 
@@ -647,6 +648,8 @@ pub struct Repr<'a> {
     pub parameter_request_list: Option<&'a [u8]>,
     /// DNS servers
     pub dns_servers: Option<Vec<Ipv4Address, MAX_DNS_SERVER_COUNT>>,
+    /// NTP servers ([RFC 2132 §8.3](https://www.rfc-editor.org/rfc/rfc2132#section-8.3)).
+    pub ntp_servers: Option<Vec<Ipv4Address, MAX_NTP_SERVER_COUNT>>,
     /// The maximum size dhcp packet the interface can receive
     pub max_size: Option<u16>,
     /// The DHCP IP lease duration, specified in seconds.
@@ -738,6 +741,7 @@ impl<'a> Repr<'a> {
         let mut subnet_mask = None;
         let mut parameter_request_list = None;
         let mut dns_servers = None;
+        let mut ntp_servers = None;
         let mut max_size = None;
         let mut lease_duration = None;
         let mut renew_duration = None;
@@ -752,6 +756,26 @@ impl<'a> Repr<'a> {
                         message_type = Ok(value);
                     }
                 }
+
+                // RFC 2132, Section 8.3.
+                (field::OPT_NTP_SERVERS, len) if len >= 4 && len % 4 == 0 => {
+                    let mut servers = Vec::new();
+                    const IP_ADDR_BYTE_LEN: usize = 4;
+
+                    for chunk in data
+                        .chunks_exact(IP_ADDR_BYTE_LEN)
+                        .take(MAX_NTP_SERVER_COUNT)
+                    {
+                        // take() already caps the iterator at the Vec's capacity, so push
+                        // can't fail here, ok() only exists to discard result
+                        servers
+                            .push(Ipv4Address::from_octets(chunk.try_into().unwrap()))
+                            .ok();
+                    }
+
+                    ntp_servers = Some(servers);
+                }
+
                 (field::OPT_REQUESTED_IP, 4) => {
                     requested_ip = Some(Ipv4Address::from_octets(data.try_into().unwrap()));
                 }
@@ -826,6 +850,7 @@ impl<'a> Repr<'a> {
             client_identifier,
             parameter_request_list,
             dns_servers,
+            ntp_servers,
             max_size,
             lease_duration,
             renew_duration,
@@ -1169,6 +1194,7 @@ mod test {
             server_identifier: None,
             parameter_request_list: None,
             dns_servers: None,
+            ntp_servers: None,
             max_size: None,
             renew_duration: None,
             rebind_duration: None,
@@ -1199,6 +1225,7 @@ mod test {
             server_identifier: None,
             parameter_request_list: Some(&[1, 3, 6, 42]),
             dns_servers: None,
+            ntp_servers: None,
             additional_options: &[],
         }
     }
@@ -1283,6 +1310,64 @@ mod test {
             &[field::OPT_PARAMETER_REQUEST_LIST, DATA.len() as u8]
         );
         assert_eq!(&bytes[2..], DATA);
+    }
+
+    fn check_ack_ntp_servers(data: &[u8], expected: Option<&[Ipv4Address]>) {
+        let mut bytes = ACK_DNS_SERVER_BYTES.to_vec();
+        assert_eq!(bytes.pop(), Some(0xff));
+        bytes.extend_from_slice(&[42, u8::try_from(data.len()).unwrap()]);
+        bytes.extend_from_slice(data);
+        bytes.push(0xff);
+
+        let packet = Packet::new_unchecked(&bytes[..]);
+        let repr = Repr::parse(&packet).unwrap();
+        assert_eq!(repr.ntp_servers.as_deref(), expected);
+        assert_eq!(
+            repr.dns_servers.unwrap()[0],
+            Ipv4Address::new(163, 1, 74, 6)
+        );
+    }
+
+    #[test]
+    fn test_parse_ack_ntp_single_server() {
+        check_ack_ntp_servers(&[192, 0, 2, 1], Some(&[Ipv4Address::new(192, 0, 2, 1)]));
+    }
+
+    #[test]
+    fn test_parse_ack_ntp_servers_in_order() {
+        check_ack_ntp_servers(
+            &[192, 0, 2, 9, 192, 0, 2, 1],
+            Some(&[
+                Ipv4Address::new(192, 0, 2, 9),
+                Ipv4Address::new(192, 0, 2, 1),
+            ]),
+        );
+    }
+
+    #[test]
+    fn test_parse_ack_ntp_invalid_lengths() {
+        check_ack_ntp_servers(&[], None);
+        check_ack_ntp_servers(&[192, 0, 2], None);
+        check_ack_ntp_servers(&[192, 0, 2, 1, 192, 0], None);
+    }
+
+    #[test]
+    fn test_parse_ack_ntp_over_capacity() {
+        check_ack_ntp_servers(
+            &[192, 0, 2, 9, 192, 0, 2, 1, 192, 0, 2, 7, 192, 0, 2, 4],
+            Some(&[
+                Ipv4Address::new(192, 0, 2, 9),
+                Ipv4Address::new(192, 0, 2, 1),
+                Ipv4Address::new(192, 0, 2, 7),
+            ]),
+        );
+    }
+
+    #[test]
+    fn test_parse_ack_ntp_absent() {
+        let packet = Packet::new_unchecked(ACK_DNS_SERVER_BYTES);
+        let repr = Repr::parse(&packet).unwrap();
+        assert_eq!(repr.ntp_servers, None);
     }
 
     #[test]

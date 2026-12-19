@@ -598,6 +598,7 @@ impl<'a> Socket<'a> {
             renew_duration: None,
             rebind_duration: None,
             dns_servers: None,
+            ntp_servers: None,
             additional_options: self.outgoing_options,
         };
 
@@ -983,6 +984,7 @@ mod test {
         server_identifier: None,
         parameter_request_list: None,
         dns_servers: None,
+        ntp_servers: None,
         max_size: None,
         renew_duration: None,
         rebind_duration: None,
