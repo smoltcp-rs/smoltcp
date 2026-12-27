@@ -557,7 +557,7 @@ impl<T: AsRef<[u8]>> UdpNhcPacket<T> {
                 let data = self.buffer.as_ref();
                 let idx = self.nhc_fields_start();
 
-                0xf000 + data[idx] as u16
+                0xf000 + data[idx + 2] as u16
             }
             0b10 => {
                 // The full 16 bits are carried in-line.
@@ -571,7 +571,7 @@ impl<T: AsRef<[u8]>> UdpNhcPacket<T> {
                 let data = self.buffer.as_ref();
                 let start = self.nhc_fields_start();
 
-                0xf0b0 + (data[start] & 0xff) as u16
+                0xf0b0 + (data[start] & 0x0f) as u16
             }
             _ => unreachable!(),
         }
@@ -851,6 +851,26 @@ mod test {
         assert_eq!(packet.checksum(), Some(0x28c4));
         assert_eq!(packet.src_port(), 5678);
         assert_eq!(packet.dst_port(), 8765);
+    }
+
+    #[test]
+    fn udp_nhc_dst_port_compressed_16_bit_src() {
+        // P = 0b01, C = 0: 16-bit inline src_port, 8-bit inline dst_port.
+        let bytes = [0xf1, 0x12, 0x34, 0x56, 0x00, 0x00];
+
+        let packet = UdpNhcPacket::new_checked(&bytes[..]).unwrap();
+        assert_eq!(packet.src_port(), 0x1234);
+        assert_eq!(packet.dst_port(), 0xf056);
+    }
+
+    #[test]
+    fn udp_nhc_dst_port_compressed_12_bit_both() {
+        // P = 0b11, C = 1: both ports compressed into one nibble each.
+        let bytes = [0xf7, 0x12];
+
+        let packet = UdpNhcPacket::new_checked(&bytes[..]).unwrap();
+        assert_eq!(packet.src_port(), 0xf0b1);
+        assert_eq!(packet.dst_port(), 0xf0b2);
     }
 
     #[test]
