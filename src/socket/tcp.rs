@@ -529,8 +529,8 @@ pub struct Socket<'a> {
     /// The last acknowledgement number sent.
     /// I.e. in an idle socket, remote_seq_no+rx_buffer.len().
     remote_last_ack: Option<TcpSeqNumber>,
-    /// The last window length sent.
-    remote_last_win: u16,
+    /// The last advertised receive window in bytes.
+    remote_last_win: usize,
     /// The sending window scaling factor advertised to remotes which support RFC 1323.
     /// It is zero if the window <= 64KiB and/or the remote does not support it.
     remote_win_shift: u8,
@@ -810,6 +810,15 @@ impl<'a> Socket<'a> {
         u16::try_from(self.rx_buffer.window() >> self.remote_win_shift).unwrap_or(u16::MAX)
     }
 
+    fn window_len_in_bytes(repr: &TcpRepr, scale: u8) -> usize {
+        // RFC 7323 §2.2: the window in a SYN or SYN-ACK is never scaled.
+        let shift = match repr.control {
+            TcpControl::Syn => 0,
+            _ => scale,
+        };
+        (repr.window_len as usize) << shift
+    }
+
     /// Return the last window field value, including scaling according to RFC 1323.
     ///
     /// Used in internal calculations as well as packet generation.
@@ -823,8 +832,7 @@ impl<'a> Socket<'a> {
         let last_ack = self.remote_last_ack?;
         let next_ack = self.remote_seq_no + self.rx_buffer.len();
 
-        let last_win = (self.remote_last_win as usize) << self.remote_win_shift;
-        let last_win_adjusted = last_win.saturating_sub(next_ack - last_ack);
+        let last_win_adjusted = self.remote_last_win.saturating_sub(next_ack - last_ack);
 
         Some(u16::try_from(last_win_adjusted >> self.remote_win_shift).unwrap_or(u16::MAX))
     }
@@ -1575,7 +1583,7 @@ impl<'a> Socket<'a> {
         // The window field [...] of every outgoing segment, with the exception of SYN
         // segments, is right-shifted by [advertised scale value] bits[...]
         reply_repr.window_len = self.scaled_window();
-        self.remote_last_win = reply_repr.window_len;
+        self.remote_last_win = Self::window_len_in_bytes(&reply_repr, self.remote_win_shift);
 
         // If the remote supports selective acknowledgement, add the option to the outgoing
         // segment.
@@ -1790,7 +1798,7 @@ impl<'a> Socket<'a> {
 
         let window_start = self.remote_seq_no + self.rx_buffer.len();
         let window_end = if let Some(last_ack) = self.remote_last_ack {
-            last_ack + ((self.remote_last_win as usize) << self.remote_win_shift)
+            last_ack + self.remote_last_win
         } else {
             window_start
         };
@@ -2144,13 +2152,8 @@ impl<'a> Socket<'a> {
         // Update remote state.
         self.remote_last_ts = Some(cx.now());
 
-        // RFC 1323: The window field (SEG.WND) in the header of every incoming segment, with the
-        // exception of SYN segments, is left-shifted by Snd.Wind.Scale bits before updating SND.WND.
-        let scale = match repr.control {
-            TcpControl::Syn => 0,
-            _ => self.remote_win_scale.unwrap_or(0),
-        };
-        let new_remote_win_len = (repr.window_len as usize) << (scale as usize);
+        let new_remote_win_len =
+            Self::window_len_in_bytes(repr, self.remote_win_scale.unwrap_or(0));
         let is_window_update = new_remote_win_len != self.remote_win_len;
         self.remote_win_len = new_remote_win_len;
 
@@ -2501,11 +2504,7 @@ impl<'a> Socket<'a> {
     /// <https://elixir.bootlin.com/linux/v6.9.9/source/net/ipv4/tcp.c#L1472>.
     fn window_to_update(&self) -> bool {
         match self.state {
-            State::SynSent
-            | State::SynReceived
-            | State::Established
-            | State::FinWait1
-            | State::FinWait2 => {
+            State::Established | State::FinWait1 | State::FinWait2 => {
                 let new_win = self.scaled_window();
                 if let Some(last_win) = self.last_scaled_window() {
                     new_win > 0 && new_win / 2 >= last_win
@@ -2920,7 +2919,7 @@ impl<'a> Socket<'a> {
             .remote_last_seq
             .max(repr.seq_number + repr.segment_len());
         self.remote_last_ack = repr.ack_number;
-        self.remote_last_win = repr.window_len;
+        self.remote_last_win = Self::window_len_in_bytes(&repr, self.remote_win_shift);
 
         if repr.segment_len() > 0 {
             self.rtte
@@ -3322,7 +3321,7 @@ mod test {
         s.local_seq_no = LOCAL_SEQ + 1;
         s.remote_last_seq = LOCAL_SEQ + 1;
         s.remote_last_ack = Some(REMOTE_SEQ + 1);
-        s.remote_last_win = s.scaled_window();
+        s.remote_last_win = (s.scaled_window() as usize) << s.remote_win_shift;
         s
     }
 
@@ -3544,6 +3543,57 @@ mod test {
                 }]
             );
         }
+    }
+
+    #[test]
+    fn test_syn_ack_window_before_first_scaled_ack() {
+        let mut s = socket_with_buffer_sizes(64, 256 * 1024);
+        s.listen(LOCAL_END).unwrap();
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: None,
+                window_scale: Some(0),
+                ..SEND_TEMPL
+            }
+        );
+        recv!(
+            s,
+            [TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: LOCAL_SEQ,
+                ack_number: Some(REMOTE_SEQ + 1),
+                max_seg_size: Some(BASE_MSS),
+                window_scale: Some(3),
+                window_len: 65535,
+                ..RECV_TEMPL
+            }]
+        );
+
+        // The last segment straddles the unscaled window by one byte.
+        for offset in (0..65536).step_by(1024) {
+            send!(
+                s,
+                TcpRepr {
+                    seq_number: REMOTE_SEQ + 1 + offset,
+                    ack_number: Some(LOCAL_SEQ + 1),
+                    payload: &[0; 1024],
+                    ..SEND_TEMPL
+                }
+            );
+        }
+        assert_eq!(s.recv_queue(), 65535);
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 65535),
+                window_len: 24576,
+                ..RECV_TEMPL
+            }]
+        );
     }
 
     #[test]
@@ -4815,7 +4865,7 @@ mod test {
         s.rx_buffer = SocketBuffer::new(vec![0; 262143]);
         s.assembler = Assembler::new();
         s.remote_win_scale = Some(0);
-        s.remote_last_win = 65535;
+        s.remote_last_win = 65535 << 2;
         s.remote_win_shift = 2;
 
         // Create a TCP segment that will mostly fill an IP frame.
@@ -8318,7 +8368,7 @@ mod test {
             }]
         );
         // Test that `dispatch` updates `remote_last_win`
-        assert_eq!(s.remote_last_win, s.rx_buffer.window() as u16);
+        assert_eq!(s.remote_last_win, s.rx_buffer.window());
         s.recv(|buffer| (buffer.len(), ())).unwrap();
         assert!(s.window_to_update());
         recv!(
@@ -8330,7 +8380,7 @@ mod test {
                 ..RECV_TEMPL
             }]
         );
-        assert_eq!(s.remote_last_win, s.rx_buffer.window() as u16);
+        assert_eq!(s.remote_last_win, s.rx_buffer.window());
         // Provoke immediate ACK to test that `process` updates `remote_last_win`
         send!(
             s,
@@ -8362,7 +8412,7 @@ mod test {
                 ..RECV_TEMPL
             })
         );
-        assert_eq!(s.remote_last_win, s.rx_buffer.window() as u16);
+        assert_eq!(s.remote_last_win, s.rx_buffer.window());
         s.recv(|buffer| (buffer.len(), ())).unwrap();
         assert!(s.window_to_update());
     }
