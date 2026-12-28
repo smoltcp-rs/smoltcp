@@ -6,6 +6,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- iface: add `Interface::handle_link_change` to recover TCP connections immediately after a link change.
 - tcp: add `set_min_rto`/`set_initial_rto` to tune the retransmission timeout bounds per socket.
 
 ## [0.14.0] - 2026-08-07

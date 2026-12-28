@@ -299,3 +299,32 @@ pub fn tcp_listen_drops_unspecified_src() {
     assert_eq!(reply, None);
     assert!(sockets.get_mut::<tcp::Socket>(handle).is_listening());
 }
+
+#[test]
+#[cfg(all(feature = "medium-ip", feature = "socket-tcp", feature = "proto-ipv4"))]
+fn test_handle_link_change() {
+    use crate::socket::tcp;
+
+    let (mut iface, mut sockets, mut device) = setup(Medium::Ip);
+    for local_port in [1234, 1235] {
+        let mut socket = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; 64]),
+            tcp::SocketBuffer::new(vec![0; 64]),
+        );
+        let remote = (Ipv4Address::new(192, 168, 1, 2), 80);
+        socket.connect(iface.context(), remote, local_port).unwrap();
+        sockets.add(socket);
+    }
+
+    iface.poll_egress(Instant::ZERO, &mut device, &mut sockets);
+    let lost = core::mem::take(&mut device.tx_queue);
+    assert_eq!(lost.len(), 2);
+
+    let now = Instant::from_millis(500);
+    iface.poll_egress(now, &mut device, &mut sockets);
+    assert!(device.tx_queue.is_empty());
+
+    iface.handle_link_change(&mut sockets);
+    iface.poll_egress(now, &mut device, &mut sockets);
+    assert_eq!(device.tx_queue, lost);
+}

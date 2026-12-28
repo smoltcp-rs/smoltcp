@@ -640,6 +640,25 @@ impl Interface {
         }
     }
 
+    /// Recover TCP connections after a link change that may have lost queued packets.
+    ///
+    /// On the next [`poll`](Self::poll) or [`poll_egress`](Self::poll_egress), each TCP
+    /// connection retransmits its unacknowledged data without waiting for the
+    /// retransmission timeout, or sends an ACK if there is none. If there is data to
+    /// send and the remote window is closed, it sends a zero-window probe instead.
+    ///
+    /// This does not flush the neighbor cache or clear neighbor-discovery backoff, so
+    /// sockets waiting on neighbor resolution still wait for it to finish.
+    #[cfg(feature = "socket-tcp")]
+    pub fn handle_link_change(&mut self, sockets: &mut SocketSet<'_>) {
+        for tcp_socket in sockets
+            .items_mut()
+            .filter_map(|i| crate::socket::tcp::Socket::downcast_mut(&mut i.socket))
+        {
+            tcp_socket.handle_link_change();
+        }
+    }
+
     fn socket_ingress(
         &mut self,
         device: &mut (impl Device + ?Sized),
