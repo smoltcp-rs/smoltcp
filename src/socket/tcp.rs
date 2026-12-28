@@ -1789,11 +1789,13 @@ impl<'a> Socket<'a> {
         }
 
         let window_start = self.remote_seq_no + self.rx_buffer.len();
+        // A FIN can advance the sequence number past the last advertised window.
         let window_end = if let Some(last_ack) = self.remote_last_ack {
             last_ack + ((self.remote_last_win as usize) << self.remote_win_shift)
         } else {
             window_start
-        };
+        }
+        .max(window_start);
         let segment_start = repr.seq_number;
         let segment_end = repr.seq_number + repr.payload.len();
 
@@ -8146,6 +8148,17 @@ mod test {
         );
         assert_eq!(s.state, State::CloseWait);
         assert_eq!(s.last_scaled_window(), Some(0));
+
+        // An in-sequence ACK can arrive before we acknowledge the FIN.
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 7,
+                ack_number: Some(LOCAL_SEQ + 1),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.recv_queue(), 6);
 
         recv!(
             s,
