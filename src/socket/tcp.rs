@@ -463,6 +463,8 @@ enum AckDelayTimer {
     Idle,
     Waiting(Instant),
     Immediate,
+    /// The link changed, so retransmit unacknowledged data, or send an ACK if there is none.
+    LinkChange,
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -1486,6 +1488,10 @@ impl<'a> Socket<'a> {
         self.tx_buffer.len()
     }
 
+    pub(crate) fn handle_link_change(&mut self) {
+        self.ack_delay_timer = AckDelayTimer::LinkChange;
+    }
+
     /// Number of octets transmitted but not yet ACKed.
     fn flight_size(&self) -> usize {
         self.remote_last_seq - self.local_seq_no
@@ -2364,6 +2370,7 @@ impl<'a> Socket<'a> {
                     tcp_trace!("delayed ack timer already force-expired");
                     AckDelayTimer::Immediate
                 }
+                AckDelayTimer::LinkChange => AckDelayTimer::LinkChange,
             };
         }
 
@@ -2468,11 +2475,15 @@ impl<'a> Socket<'a> {
         match self.ack_delay_timer {
             AckDelayTimer::Idle => true,
             AckDelayTimer::Waiting(t) => t <= timestamp,
-            AckDelayTimer::Immediate => true,
+            AckDelayTimer::Immediate | AckDelayTimer::LinkChange => true,
         }
     }
 
     fn ack_to_transmit(&self) -> bool {
+        if self.ack_delay_timer == AckDelayTimer::LinkChange {
+            return true;
+        }
+
         if let Some(remote_last_ack) = self.remote_last_ack {
             remote_last_ack < self.remote_seq_no + self.rx_buffer.len()
         } else {
@@ -2559,6 +2570,22 @@ impl<'a> Socket<'a> {
             // If a timeout expires, we should abort the connection.
             net_debug!("timeout exceeded");
             self.set_state(State::Closed);
+        } else if self.state != State::Closed && self.ack_delay_timer == AckDelayTimer::LinkChange {
+            // Rewind as we do when the retransmission timer expires, but without backing off
+            // or reducing the congestion window. This is not done in `handle_link_change()`,
+            // because a socket that is aborted or times out before it is polled still needs
+            // the last sequence number for its RST.
+            self.remote_last_seq = self.local_seq_no;
+            self.rtte.on_retransmit();
+            let rto = self.rtte.retransmission_timeout();
+            if self.remote_win_len == 0 && !self.tx_buffer.is_empty() {
+                self.timer = Timer::ZeroWindowProbe {
+                    expires_at: cx.now(),
+                    delay: rto,
+                };
+            } else if self.timer.is_retransmit() {
+                self.timer.set_for_retransmit(cx.now(), rto);
+            }
         } else if self.timer.should_retransmit(cx.now()) {
             if let Timer::Retransmit { .. } = self.timer {
                 // If a retransmit timer expired, we should resend data starting at the last ACK.
@@ -2896,7 +2923,7 @@ impl<'a> Socket<'a> {
             AckDelayTimer::Waiting(_) => {
                 tcp_trace!("stop delayed ack timer")
             }
-            AckDelayTimer::Immediate => {
+            AckDelayTimer::Immediate | AckDelayTimer::LinkChange => {
                 tcp_trace!("stop delayed ack timer (was force-expired)")
             }
         }
@@ -2977,7 +3004,7 @@ impl<'a> Socket<'a> {
                 (false, _) => PollAt::Ingress,
                 (true, AckDelayTimer::Idle) => PollAt::Now,
                 (true, AckDelayTimer::Waiting(t)) => PollAt::Time(t),
-                (true, AckDelayTimer::Immediate) => PollAt::Now,
+                (true, AckDelayTimer::Immediate | AckDelayTimer::LinkChange) => PollAt::Now,
             };
 
             let timeout_poll_at = match (self.remote_last_ts, self.timeout) {
@@ -6688,6 +6715,249 @@ mod test {
             payload: &data[..1024],
             ..RECV_TEMPL
         }));
+    }
+
+    #[test]
+    fn test_link_change_retransmits_data() {
+        let mut s = socket_established();
+        s.remote_mss = 3;
+        s.send_slice(b"abcdef").unwrap();
+        recv!(s, time 0, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"abc"[..],
+            ..RECV_TEMPL
+        }));
+        recv!(s, time 0, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 3,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"def"[..],
+            ..RECV_TEMPL
+        }));
+        assert!(s.rtte.timestamp.is_some());
+        recv_nothing!(s, time 500);
+
+        s.handle_link_change();
+        assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Now);
+        recv!(s, time 500, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"abc"[..],
+            ..RECV_TEMPL
+        }));
+        assert!(s.rtte.timestamp.is_none());
+        recv!(s, time 500, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 3,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"def"[..],
+            ..RECV_TEMPL
+        }));
+
+        // The retransmission timer was restarted from the link change, without backing off.
+        recv_nothing!(s, time 1000);
+        recv_nothing!(s, time 1499);
+        recv!(s, time 1500, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"abc"[..],
+            ..RECV_TEMPL
+        }));
+    }
+
+    #[test]
+    fn test_link_change_sends_ack_without_data() {
+        let mut s = socket_established();
+        recv_nothing!(s);
+
+        s.handle_link_change();
+        assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Now);
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                ..RECV_TEMPL
+            }]
+        );
+        assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Ingress);
+        recv_nothing!(s);
+    }
+
+    #[test]
+    fn test_link_change_then_abort_keeps_rst_sequence_number() {
+        let mut s = socket_established();
+        s.send_slice(b"abcdef").unwrap();
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"abcdef"[..],
+                ..RECV_TEMPL
+            }]
+        );
+
+        s.handle_link_change();
+        s.abort();
+        recv!(
+            s,
+            [TcpRepr {
+                control: TcpControl::Rst,
+                seq_number: LOCAL_SEQ + 1 + 6,
+                ack_number: Some(REMOTE_SEQ + 1),
+                ..RECV_TEMPL
+            }]
+        );
+    }
+
+    #[test]
+    fn test_link_change_then_timeout_keeps_rst_sequence_number() {
+        let mut s = socket_established();
+        s.set_timeout(Some(Duration::from_millis(1000)));
+        s.send_slice(b"abcdef").unwrap();
+        recv!(
+            s,
+            time 0,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"abcdef"[..],
+                ..RECV_TEMPL
+            }]
+        );
+
+        s.handle_link_change();
+        recv!(
+            s,
+            time 1000,
+            [TcpRepr {
+                control: TcpControl::Rst,
+                seq_number: LOCAL_SEQ + 1 + 6,
+                ack_number: Some(REMOTE_SEQ + 1),
+                ..RECV_TEMPL
+            }]
+        );
+    }
+
+    #[test]
+    fn test_link_change_zero_window_with_in_flight_data() {
+        let mut s = socket_established();
+        s.send_slice(b"abcdef").unwrap();
+        recv!(s, time 0, Ok(TcpRepr {
+            control:    TcpControl::Psh,
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"abcdef"[..],
+            ..RECV_TEMPL
+        }), exact);
+
+        // Peer closes the window while data is still in flight; Retransmit stays armed.
+        send!(s, time 600, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1),
+            window_len: 0,
+            ..SEND_TEMPL
+        });
+        recv_nothing!(s, time 900);
+
+        s.handle_link_change();
+        assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Now);
+        recv!(s, time 900, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"a"[..],
+            ..RECV_TEMPL
+        }), exact);
+
+        recv_nothing!(s, time 2899);
+        recv!(s, time 2900, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"a"[..],
+            ..RECV_TEMPL
+        }), exact);
+    }
+
+    #[test]
+    fn test_link_change_retransmits_fin_with_zero_window() {
+        let mut s = socket_established();
+        send!(s, time 0, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1),
+            window_len: 0,
+            ..SEND_TEMPL
+        });
+        s.close();
+        recv!(s, time 0, Ok(TcpRepr {
+            control:    TcpControl::Fin,
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            ..RECV_TEMPL
+        }), exact);
+        recv_nothing!(s, time 500);
+
+        s.handle_link_change();
+        assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Now);
+        recv!(s, time 500, Ok(TcpRepr {
+            control:    TcpControl::Fin,
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            ..RECV_TEMPL
+        }), exact);
+        recv_nothing!(s, time 500);
+    }
+
+    #[cfg(feature = "socket-tcp-reno")]
+    #[test]
+    fn test_link_change_keeps_congestion_window() {
+        let mut s = socket_established();
+        s.set_congestion_control(CongestionControl::Reno);
+        let window = s.congestion_controller.inner_mut().window();
+        s.send_slice(b"abcdef").unwrap();
+        for _ in 0..2 {
+            s.handle_link_change();
+            recv!(
+                s,
+                [TcpRepr {
+                    seq_number: LOCAL_SEQ + 1,
+                    ack_number: Some(REMOTE_SEQ + 1),
+                    payload: &b"abcdef"[..],
+                    ..RECV_TEMPL
+                }]
+            );
+        }
+        assert_eq!(s.congestion_controller.inner_mut().window(), window);
+    }
+
+    #[test]
+    fn test_link_change_keeps_pending_ack_with_delayed_ack() {
+        let mut s = socket_established();
+        s.set_ack_delay(Some(ACK_DELAY_DEFAULT));
+
+        s.handle_link_change();
+        // Receiving an in-order segment before dispatch must not downgrade to Waiting.
+        send!(
+            s,
+            time 0,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"ab"[..],
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Now);
+        recv!(
+            s,
+            time 0,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 2),
+                window_len: 62,
+                ..RECV_TEMPL
+            }]
+        );
+        assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Ingress);
     }
 
     #[test]
