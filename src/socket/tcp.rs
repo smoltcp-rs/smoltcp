@@ -1478,6 +1478,8 @@ impl<'a> Socket<'a> {
     ///
     /// This function otherwise behaves identically to [recv_slice](#method.recv_slice).
     pub fn peek_slice(&mut self, data: &mut [u8]) -> Result<usize, RecvError> {
+        self.recv_error_check()?;
+
         Ok(self.rx_buffer.read_allocated(0, data))
     }
 
@@ -4732,6 +4734,40 @@ mod test {
             &mut peeked_buf[..actually_peeked],
             &mut recv_buf[..actually_recvd]
         );
+    }
+
+    #[test]
+    fn test_peek_slice_after_fin() {
+        let mut s = socket_established();
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"abc"[..],
+                ..SEND_TEMPL
+            }
+        );
+
+        // The data received before the FIN can still be peeked at.
+        let mut buf = [0u8; 8];
+        assert_eq!(s.peek_slice(&mut buf), Ok(3));
+        assert_eq!(s.recv_slice(&mut buf), Ok(3));
+
+        assert_eq!(s.recv_slice(&mut buf), Err(RecvError::Finished));
+        assert_eq!(s.peek(8), Err(RecvError::Finished));
+        assert_eq!(s.peek_slice(&mut buf), Err(RecvError::Finished));
+    }
+
+    #[test]
+    fn test_peek_slice_not_open() {
+        let mut s = socket();
+        assert_eq!(s.state, State::Closed);
+
+        let mut buf = [0u8; 8];
+        assert_eq!(s.peek(8), Err(RecvError::InvalidState));
+        assert_eq!(s.peek_slice(&mut buf), Err(RecvError::InvalidState));
     }
 
     #[test]
