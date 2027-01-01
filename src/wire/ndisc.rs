@@ -10,19 +10,33 @@ use crate::wire::{NdiscOption, NdiscOptionRepr};
 use crate::wire::{NdiscPrefixInformation, NdiscRedirectedHeader};
 
 bitflags! {
-    #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+    #[derive(PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Clone, Copy)]
     pub struct RouterFlags: u8 {
         const MANAGED = 0b10000000;
         const OTHER   = 0b01000000;
     }
 }
 
+#[cfg(feature = "defmt")]
+impl defmt::Format for RouterFlags {
+    fn format(&self, fmt: defmt::Formatter) {
+        self.bits().format(fmt);
+    }
+}
+
 bitflags! {
-    #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+    #[derive(PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Clone, Copy)]
     pub struct NeighborFlags: u8 {
         const ROUTER    = 0b10000000;
         const SOLICITED = 0b01000000;
         const OVERRIDE  = 0b00100000;
+    }
+}
+
+#[cfg(feature = "defmt")]
+impl defmt::Format for NeighborFlags {
+    fn format(&self, fmt: defmt::Formatter) {
+        self.bits().format(fmt);
     }
 }
 
